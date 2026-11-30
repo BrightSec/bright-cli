@@ -116,9 +116,7 @@ export class HttpRequestExecutor implements RequestExecutor {
 
       return await this.tryRequestWithCertificates(options, targetCerts);
     } catch (err) {
-      const { cause } = err;
-      const { message, code, syscall, name } = cause ?? err;
-      const errorCode = code ?? syscall ?? name;
+      const { message, errorCode } = this.describeFailure(err);
 
       logger.error(
         'Error executing request: "%s %s HTTP/1.1"',
@@ -133,6 +131,37 @@ export class HttpRequestExecutor implements RequestExecutor {
         protocol: this.protocol
       });
     }
+  }
+
+  private describeFailure(err: unknown): {
+    message?: string;
+    errorCode?: string;
+  } {
+    // Virtual scripts can throw any value, not only an Error.
+    if (typeof err !== 'object' || err === null) {
+      return { message: String(err) };
+    }
+
+    const { cause } = err as { cause?: unknown };
+    const { message, code, syscall, name } = (
+      typeof cause === 'object' && cause !== null ? cause : err
+    ) as {
+      message?: unknown;
+      code?: unknown;
+      syscall?: unknown;
+      name?: unknown;
+    };
+
+    return {
+      message: typeof message === 'string' ? message : undefined,
+      // The bridges classify failures by string codes only.
+      errorCode:
+        typeof code === 'number'
+          ? CurlErrorMapper.toErrorCode(code)
+          : [code, syscall, name].find(
+              (value): value is string => typeof value === 'string'
+            )
+    };
   }
 
   private request(options: Request): Promise<{

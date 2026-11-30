@@ -16,7 +16,7 @@ import {
   verify,
   when
 } from 'ts-mockito';
-import { Curl } from '@brightsec/node-libcurl';
+import { Curl, CurlCode } from '@brightsec/node-libcurl';
 import forge from 'node-forge';
 import http from 'node:http';
 import http2 from 'node:http2';
@@ -595,6 +595,79 @@ describe('HttpRequestExecutor', () => {
         errorCode: 'EPROTO'
       });
     });
+
+    it.each([
+      {
+        code: CurlCode.CURLE_OPERATION_TIMEDOUT,
+        expected: 'ETIMEDOUT'
+      },
+      {
+        code: CurlCode.CURLE_UNSUPPORTED_PROTOCOL,
+        expected: 'CURLE_UNSUPPORTED_PROTOCOL'
+      }
+    ])(
+      'should report a numeric error code $code as the string $expected',
+      async ({ code, expected }) => {
+        // arrange
+        const { request, requestOptions } = createRequest();
+        const { hostname: virtualScriptId } = new URL(requestOptions.url);
+        const virtualScript = new VirtualScript(
+          virtualScriptId,
+          VirtualScriptType.LOCAL,
+          'console.log("test code");'
+        );
+        when(spy(virtualScript).exec(anyString(), anything())).thenReject(
+          Object.assign(new Error('script failed'), { code })
+        );
+        when(virtualScriptsMock.find(virtualScriptId)).thenReturn(
+          virtualScript
+        );
+        const sut = buildSut();
+
+        // act
+        const response = await sut.execute(request);
+
+        // assert
+        expect(response).toMatchObject({
+          protocol: Protocol.HTTP,
+          statusCode: undefined,
+          errorCode: expected,
+          message: 'script failed'
+        });
+      }
+    );
+
+    it.each([null, undefined, 'script failed'])(
+      'should return an error response when a script throws %p',
+      async (thrown) => {
+        // arrange
+        const { request, requestOptions } = createRequest();
+        const { hostname: virtualScriptId } = new URL(requestOptions.url);
+        const virtualScript = new VirtualScript(
+          virtualScriptId,
+          VirtualScriptType.LOCAL,
+          'console.log("test code");'
+        );
+        when(spy(virtualScript).exec(anyString(), anything())).thenCall(() =>
+          Promise.reject(thrown)
+        );
+        when(virtualScriptsMock.find(virtualScriptId)).thenReturn(
+          virtualScript
+        );
+        const sut = buildSut();
+
+        // act
+        const response = await sut.execute(request);
+
+        // assert
+        expect(response).toMatchObject({
+          protocol: Protocol.HTTP,
+          statusCode: undefined,
+          errorCode: undefined,
+          message: String(thrown)
+        });
+      }
+    );
 
     it('should truncate response body with not white-listed mime type', async () => {
       // arrange

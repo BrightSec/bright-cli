@@ -16,8 +16,10 @@ import {
   verify,
   when
 } from 'ts-mockito';
-import { Curl } from '@brightsec/node-libcurl';
+import { Curl, CurlCode } from '@brightsec/node-libcurl';
+import forge from 'node-forge';
 import http from 'node:http';
+import http2 from 'node:http2';
 import { once } from 'node:events';
 import net, { AddressInfo } from 'node:net';
 import { promisify } from 'node:util';
@@ -50,6 +52,29 @@ const WARMUP_REQUESTS = 3;
 const MAX_MEAN_LATENCY_MS = 50;
 
 const serversToClose: http.Server[] = [];
+
+// Generated per run instead of committed: a checked-in private key, even a
+// throwaway one, trips secret scanners. 2048-bit RSA because OpenSSL's default
+// security level rejects shorter keys. The executor disables peer
+// verification, so trust is irrelevant.
+const createTestTlsCredentials = (): { key: string; cert: string } => {
+  const { privateKey, publicKey } = forge.pki.rsa.generateKeyPair(2048);
+  const cert = forge.pki.createCertificate();
+  const subject = [{ name: 'commonName', value: '127.0.0.1' }];
+
+  cert.publicKey = publicKey;
+  cert.serialNumber = '01';
+  cert.validity.notBefore = new Date(Date.now() - 60_000);
+  cert.validity.notAfter = new Date(Date.now() + 24 * 60 * 60 * 1000);
+  cert.setSubject(subject);
+  cert.setIssuer(subject);
+  cert.sign(privateKey, forge.md.sha256.create());
+
+  return {
+    key: forge.pki.privateKeyToPem(privateKey),
+    cert: forge.pki.certificateToPem(cert)
+  };
+};
 
 async function startServer(
   handler?: (req: http.IncomingMessage, res: http.ServerResponse) => void
@@ -570,6 +595,79 @@ describe('HttpRequestExecutor', () => {
         errorCode: 'EPROTO'
       });
     });
+
+    it.each([
+      {
+        code: CurlCode.CURLE_OPERATION_TIMEDOUT,
+        expected: 'ETIMEDOUT'
+      },
+      {
+        code: CurlCode.CURLE_UNSUPPORTED_PROTOCOL,
+        expected: 'CURLE_UNSUPPORTED_PROTOCOL'
+      }
+    ])(
+      'should report a numeric error code $code as the string $expected',
+      async ({ code, expected }) => {
+        // arrange
+        const { request, requestOptions } = createRequest();
+        const { hostname: virtualScriptId } = new URL(requestOptions.url);
+        const virtualScript = new VirtualScript(
+          virtualScriptId,
+          VirtualScriptType.LOCAL,
+          'console.log("test code");'
+        );
+        when(spy(virtualScript).exec(anyString(), anything())).thenReject(
+          Object.assign(new Error('script failed'), { code })
+        );
+        when(virtualScriptsMock.find(virtualScriptId)).thenReturn(
+          virtualScript
+        );
+        const sut = buildSut();
+
+        // act
+        const response = await sut.execute(request);
+
+        // assert
+        expect(response).toMatchObject({
+          protocol: Protocol.HTTP,
+          statusCode: undefined,
+          errorCode: expected,
+          message: 'script failed'
+        });
+      }
+    );
+
+    it.each([null, undefined, 'script failed'])(
+      'should return an error response when a script throws %p',
+      async (thrown) => {
+        // arrange
+        const { request, requestOptions } = createRequest();
+        const { hostname: virtualScriptId } = new URL(requestOptions.url);
+        const virtualScript = new VirtualScript(
+          virtualScriptId,
+          VirtualScriptType.LOCAL,
+          'console.log("test code");'
+        );
+        when(spy(virtualScript).exec(anyString(), anything())).thenCall(() =>
+          Promise.reject(thrown)
+        );
+        when(virtualScriptsMock.find(virtualScriptId)).thenReturn(
+          virtualScript
+        );
+        const sut = buildSut();
+
+        // act
+        const response = await sut.execute(request);
+
+        // assert
+        expect(response).toMatchObject({
+          protocol: Protocol.HTTP,
+          statusCode: undefined,
+          errorCode: undefined,
+          message: String(thrown)
+        });
+      }
+    );
 
     it('should truncate response body with not white-listed mime type', async () => {
       // arrange
@@ -2286,6 +2384,150 @@ describe('HttpRequestExecutor', () => {
         withinBudget: mean < MAX_MEAN_LATENCY_MS
       }).toEqual(expect.objectContaining({ withinBudget: true }));
     }, 60000);
+
+    const expectWellFormed = (headers: Record<string, string | string[]>) => {
+      for (const [name, value] of Object.entries(headers)) {
+        expect(name).not.toMatch(/[:\s]/);
+        for (const v of Array.isArray(value) ? value : [value]) {
+          expect(typeof v).toBe('string');
+        }
+      }
+    };
+
+    it('should deliver empty header values from an HTTP/1.1 target as empty strings', async () => {
+      // arrange
+      const server = net.createServer((socket) =>
+        socket.on('data', () => {
+          socket.write(
+            'HTTP/1.1 200 OK\r\nexpires:\r\ncache-control: \r\npragma:\r\nx-nospace:value\r\nx-padded:   value  \r\nContent-Length: 0\r\nConnection: close\r\n\r\n'
+          );
+          socket.end();
+        })
+      );
+      server.listen(0, '127.0.0.1');
+      await once(server, 'listening');
+      const { port } = server.address() as AddressInfo;
+      const { request } = createRequest({ url: `http://127.0.0.1:${port}/` });
+      const sut = buildSut({ timeout: 5000 });
+
+      try {
+        // act
+        const response = await sut.execute(request);
+
+        // assert
+        expect(response.headers).toMatchObject({
+          'expires': '',
+          'cache-control': '',
+          'pragma': '',
+          'x-nospace': 'value',
+          'x-padded': 'value'
+        });
+        expectWellFormed(response.headers ?? {});
+      } finally {
+        server.close();
+      }
+    });
+
+    it('should deliver empty header values from an HTTP/2 TLS target as empty strings', async () => {
+      // arrange
+      const server = http2.createSecureServer(createTestTlsCredentials());
+      server.on('stream', (stream) => {
+        stream.respond({
+          ':status': 200,
+          'expires': '',
+          'cache-control': '',
+          'pragma': '',
+          'set-cookie': ['a=1; Path=/', 'b=2']
+        });
+        stream.end();
+      });
+      server.listen(0, '127.0.0.1');
+      await once(server, 'listening');
+      const { port } = server.address() as AddressInfo;
+      const { request } = createRequest({
+        url: `https://127.0.0.1:${port}/`
+      });
+      const sut = buildSut({ timeout: 5000 });
+
+      try {
+        // act
+        const response = await sut.execute(request);
+
+        // assert
+        expect(response.statusCode).toBe(200);
+        expect(response.headers).toMatchObject({
+          'expires': '',
+          'cache-control': '',
+          'pragma': '',
+          'set-cookie': ['a=1; Path=/', 'b=2']
+        });
+        expectWellFormed(response.headers ?? {});
+      } finally {
+        server.close();
+      }
+    });
+  });
+
+  // Pins the libcurl behaviour on the supported runtime (engines: >=22 <=24).
+  describe('execute', () => {
+    // Redefines the readonly url on a valid request to bypass the blank-url
+    // check in the constructor.
+    const malformedRequest = (url: string): Request => {
+      const request = new Request({
+        url: 'http://placeholder.invalid/',
+        protocol: Protocol.HTTP
+      });
+      Object.defineProperty(request, 'url', { value: url, writable: false });
+
+      return request;
+    };
+
+    // libcurl rejects each malformed authority as CURLE_URL_MALFORMAT. What
+    // matters is that execute returns this failure rather than throwing,
+    // hanging, or short-circuiting with ERR_INVALID_URL.
+    const CURL_MALFORMAT_MESSAGE =
+      'Request failed: URL using bad/illegal format or missing URL';
+
+    const cases: [name: string, url: string][] = [
+      ['non-numeric port', 'http://host.invalid:notaport/'],
+      ['port > 65535', 'http://host.invalid:99999/'],
+      ['unbracketed IPv6', 'http://::1/'],
+      ['space in host', 'http://ho st.invalid/'],
+      ['[not-ipv6]', 'http://[not-ipv6]/'],
+      ['empty string', '']
+    ];
+
+    it.each(cases)(
+      'should reach libcurl and return a defined error for %s (not ERR_INVALID_URL, no throw/hang)',
+      async (_name, url) => {
+        // arrange
+        const sut = buildSut();
+        const request = malformedRequest(url);
+
+        // act
+        const response = await sut.execute(request);
+
+        // assert
+        expect(response.errorCode).toBeDefined();
+        expect(response.errorCode).not.toBe('ERR_INVALID_URL');
+        expect(response.message).toBe(CURL_MALFORMAT_MESSAGE);
+      },
+      10_000
+    );
+
+    it('should short-circuit an empty authority without reaching a virtual script', async () => {
+      // arrange — an origin-form target has no hostname, so no virtual script
+      // lookup is attempted.
+      const sut = buildSut();
+      const request = malformedRequest('/origin-form-only');
+
+      // act
+      const response = await sut.execute(request);
+
+      // assert
+      expect(response).toBeDefined();
+      verify(virtualScriptsMock.find(anything())).never();
+    });
   });
 
   // Pins the libcurl behaviour on the supported runtime (engines: >=22 <=24).

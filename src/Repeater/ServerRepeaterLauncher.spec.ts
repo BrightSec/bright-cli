@@ -65,6 +65,7 @@ describe('ServerRepeaterLauncher', () => {
     loggerErrorSpy = jest.spyOn(logger, 'error').mockImplementation(() => 0);
 
     when(cliInfoMock.version).thenReturn('0.0.0-test');
+    when(cliInfoMock.instanceId).thenReturn('3f9a1c07');
     when(virtualScriptsMock.size).thenReturn(0);
     when(virtualScriptsMock.count(anything())).thenReturn(0);
 
@@ -187,6 +188,26 @@ describe('ServerRepeaterLauncher', () => {
       // assert
       expect(captureException).not.toHaveBeenCalled();
       expect(loggerErrorSpy).toHaveBeenCalled();
+    });
+
+    it('should print the instance ID once the Repeater is deployed', async () => {
+      // arrange
+      const loggerLogSpy = jest
+        .spyOn(logger, 'log')
+        .mockImplementation(() => 0);
+
+      // act
+      await (
+        handlers.get(RepeaterServerEvents.CONNECTED) as () => Promise<void>
+      )();
+
+      // assert
+      expect(loggerLogSpy).toHaveBeenCalledWith(
+        'The Repeater (%s) started, instance ID: %s',
+        '0.0.0-test',
+        '3f9a1c07'
+      );
+      loggerLogSpy.mockRestore();
     });
 
     it('should log a reconnecting warning on a reconnection attempt', () => {

@@ -1,6 +1,6 @@
 {
   "name": "@brightsec/cli",
-  "version": "13.18.0",
+  "version": "13.18.1-next.1",
   "private": false,
   "repository": {
     "type": "git",

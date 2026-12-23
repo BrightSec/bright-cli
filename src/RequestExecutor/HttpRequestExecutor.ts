@@ -17,6 +17,7 @@ import { safeParse } from 'fast-content-type-parse';
 import {
   Curl,
   CurlAuth,
+  CurlCode,
   CurlFeature,
   CurlGssApi,
   HeaderInfo,
@@ -172,8 +173,18 @@ export class HttpRequestExecutor implements RequestExecutor {
   }> {
     return new Promise((resolve, reject) => {
       const curl = new Curl();
+      const receivedHeaders: Buffer[] = [];
+      const receivedBody: Buffer[] = [];
 
       this.configureCurl(curl, options);
+
+      curl.on('header', (chunk: Buffer) => {
+        receivedHeaders.push(chunk);
+      });
+
+      curl.on('data', (chunk: Buffer) => {
+        receivedBody.push(chunk);
+      });
 
       curl.on(
         'end',
@@ -190,10 +201,26 @@ export class HttpRequestExecutor implements RequestExecutor {
       );
 
       curl.on('error', (err: Error) => {
+        const curlCode = CurlErrorMapper.resolveCurlCode(err);
+        const recoveredResponse =
+          curlCode === CurlCode.CURLE_RECV_ERROR
+            ? this.recoverReceivedResponse(
+                options,
+                curl,
+                receivedHeaders,
+                receivedBody
+              )
+            : undefined;
+
+        if (recoveredResponse) {
+          setImmediate(() => curl.close());
+          resolve(recoveredResponse);
+
+          return;
+        }
+
         // libcurl reports failures as a CURLcode rather than the Node.js-style
         // code consumers rely on to classify target failures; normalize it.
-        const curlCode = CurlErrorMapper.resolveCurlCode(err);
-
         if (curlCode !== undefined) {
           Object.assign(err, {
             code: CurlErrorMapper.toErrorCode(
@@ -399,6 +426,107 @@ export class HttpRequestExecutor implements RequestExecutor {
     }
 
     return lines;
+  }
+
+  private recoverReceivedResponse(
+    request: Request,
+    curl: Curl,
+    receivedHeaders: Buffer[],
+    receivedBody: Buffer[]
+  ):
+    | {
+        statusCode: number;
+        headers: Record<string, string | string[]>;
+        rawBody: Buffer;
+        ttfb: number;
+      }
+    | undefined {
+    const statusCode = curl.getInfo('RESPONSE_CODE') as number;
+
+    if (!Number.isInteger(statusCode) || statusCode < 100) {
+      return undefined;
+    }
+
+    const headers = this.parseRawCurlHeaders(receivedHeaders);
+    const rawBody = Buffer.concat(receivedBody);
+
+    if (
+      !this.isCompleteReceivedResponse(request, statusCode, headers, rawBody)
+    ) {
+      return undefined;
+    }
+
+    const ttfbUs = curl.getInfo('STARTTRANSFER_TIME_T') as number;
+
+    return {
+      statusCode,
+      headers,
+      rawBody,
+      ttfb: Math.round(ttfbUs / 1000)
+    };
+  }
+
+  private isCompleteReceivedResponse(
+    request: Request,
+    statusCode: number,
+    headers: Record<string, string | string[]>,
+    rawBody: Buffer
+  ): boolean {
+    if (this.responseHasNoBody(request.method, statusCode)) {
+      return true;
+    }
+
+    const contentLength = headers['content-length'];
+
+    if (typeof contentLength === 'string') {
+      const expectedLength = Number(contentLength);
+
+      if (Number.isInteger(expectedLength)) {
+        return rawBody.byteLength === expectedLength;
+      }
+    }
+
+    // A close-delimited response has no body-length marker. If libcurl has
+    // delivered the headers and body before the peer reset the connection,
+    // preserve that response instead of converting it into a target failure.
+    const connection = headers.connection;
+    const connectionValue = Array.isArray(connection)
+      ? connection.join(',')
+      : connection;
+
+    return connectionValue?.toLowerCase().includes('close') ?? false;
+  }
+
+  private parseRawCurlHeaders(
+    rawHeaders: Buffer[]
+  ): Record<string, string | string[]> {
+    const blocks = Buffer.concat(rawHeaders)
+      .toString('latin1')
+      .split(/\r?\n\r?\n/)
+      .filter((block) => /^HTTP\/\d(?:\.\d)? \d{3}/.test(block));
+    const lastBlock = blocks[blocks.length - 1];
+    const result: Record<string, string | string[]> = {};
+
+    if (!lastBlock) return result;
+
+    for (const line of lastBlock.split(/\r?\n/).slice(1)) {
+      const separator = line.indexOf(':');
+
+      if (separator <= 0) continue;
+
+      const key = line.slice(0, separator).trim().toLowerCase();
+      const value = line.slice(separator + 1).trim();
+      const previous = result[key];
+
+      result[key] =
+        previous === undefined
+          ? value
+          : Array.isArray(previous)
+          ? [...previous, value]
+          : [previous, value];
+    }
+
+    return result;
   }
 
   private parseCurlHeaders(

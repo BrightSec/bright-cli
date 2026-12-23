@@ -20,6 +20,7 @@ import { Curl, CurlCode } from '@brightsec/node-libcurl';
 import forge from 'node-forge';
 import http from 'node:http';
 import http2 from 'node:http2';
+import tls from 'node:tls';
 import { once } from 'node:events';
 import net, { AddressInfo } from 'node:net';
 import { promisify } from 'node:util';
@@ -573,6 +574,62 @@ describe('HttpRequestExecutor', () => {
           statusCode: undefined,
           errorCode: 'ECONNRESET'
         });
+      } finally {
+        server.close();
+      }
+    });
+
+    it('should preserve a complete response received before a TLS reset', async () => {
+      // arrange
+      const server = tls.createServer(
+        {
+          ...createTestTlsCredentials(),
+          minVersion: 'TLSv1.3',
+          maxVersion: 'TLSv1.3'
+        },
+        (socket) => {
+          let requestData = '';
+
+          socket.on('data', (chunk) => {
+            requestData += chunk.toString();
+
+            if (!requestData.includes('\r\n\r\nrequest')) return;
+
+            socket.write(
+              'HTTP/1.1 500 Internal Server Error\r\n' +
+                'Connection: close\r\n' +
+                '\r\n' +
+                'failure',
+              () => {
+                (
+                  socket as unknown as { _parent: net.Socket }
+                )._parent.resetAndDestroy();
+              }
+            );
+          });
+        }
+      );
+      server.listen(0, '127.0.0.1');
+      await once(server, 'listening');
+      const { port } = server.address() as AddressInfo;
+      const { request } = createRequest({
+        method: 'POST',
+        body: 'request',
+        url: `https://127.0.0.1:${port}/`
+      });
+      const sut = buildSut({ timeout: 5000 });
+
+      try {
+        // act
+        const response = await sut.execute(request);
+
+        // assert
+        expect(response).toMatchObject({
+          statusCode: 500,
+          headers: { connection: 'close' },
+          body: 'failure'
+        });
+        expect(response.errorCode).toBeUndefined();
       } finally {
         server.close();
       }

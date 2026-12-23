@@ -195,11 +195,12 @@ export class HttpRequestExecutor implements RequestExecutor {
         const curlCode = CurlErrorMapper.resolveCurlCode(err);
 
         if (curlCode !== undefined) {
+          const osErrno = curl.getInfo('OS_ERRNO') as number;
+
           Object.assign(err, {
-            code: CurlErrorMapper.toErrorCode(
-              curlCode,
-              curl.getInfo('OS_ERRNO') as number
-            )
+            code: CurlErrorMapper.toErrorCode(curlCode, osErrno),
+            osErrno,
+            tlsEstablished: (curl.getInfo('APPCONNECT_TIME') as number) > 0
           });
         }
 
@@ -727,7 +728,7 @@ export class HttpRequestExecutor implements RequestExecutor {
     return this.handleResponseScript(request, response);
   }
 
-  private tryRequestWithCertificates(
+  private async tryRequestWithCertificates(
     request: Request,
     certs: Cert[]
   ): Promise<Response> {
@@ -745,16 +746,59 @@ export class HttpRequestExecutor implements RequestExecutor {
 
           return response;
         } catch (error) {
-          const msg = Helpers.isTlsCertError(error)
-            ? `Failed to do successful request with certificate ${cert.path}. It will be excluded from list of known certificates.`
-            : `Unexpected error occured during request: ${error}`;
-          logger.warn(msg);
+          logger.warn(
+            this.isCertificateFailure(error)
+              ? `The TLS connection with certificate ${cert.path} failed: ${error}`
+              : `Request with certificate ${cert.path} failed: ${error}`
+          );
           throw error;
         }
       }
     );
 
     // @ts-expect-error TS forces to use es2021
-    return Promise.any(requestsWithCerts);
+    const anySucceeded: Promise<Response> = Promise.any(requestsWithCerts);
+
+    try {
+      return await anySucceeded;
+    } catch (err) {
+      // Promise.any rejects with an AggregateError that has no code of its
+      // own; report the failure of the request instead, so the real error
+      // code (e.g. ECONNRESET) reaches the bridges instead of UNKNOWN.
+      throw this.pickCertificateRequestFailure(err);
+    }
+  }
+
+  // A connection reset by the target after the TLS handshake is not a
+  // certificate problem: the target accepted the TLS connection and the
+  // request was already sent. A rejected client certificate shows up either
+  // before the handshake completes or, with TLS 1.3, as a TLS alert that
+  // libcurl reports without an OS errno.
+  private isCertificateFailure(error: unknown): boolean {
+    const { tlsEstablished, osErrno } = error as {
+      tlsEstablished?: boolean;
+      osErrno?: number;
+    };
+
+    if (tlsEstablished && typeof osErrno === 'number' && osErrno > 0) {
+      return false;
+    }
+
+    return Helpers.isTlsCertError(error as Error);
+  }
+
+  private pickCertificateRequestFailure(err: unknown): unknown {
+    const { errors } = (err ?? {}) as { errors?: unknown[] };
+
+    if (!Array.isArray(errors) || errors.length === 0) {
+      return err;
+    }
+
+    // With several certificates, the failure that is not about a certificate
+    // says more about the target than a rejected certificate does.
+    return (
+      errors.find((error: unknown) => !this.isCertificateFailure(error)) ??
+      errors[0]
+    );
   }
 }

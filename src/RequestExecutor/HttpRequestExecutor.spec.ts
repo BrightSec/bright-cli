@@ -2,6 +2,7 @@ import 'reflect-metadata';
 import { HttpRequestExecutor } from './HttpRequestExecutor';
 import { VirtualScript, VirtualScripts, VirtualScriptType } from '../Scripts';
 import { Protocol } from './Protocol';
+import { logger } from '../Utils';
 import { Request, RequestOptions, Cert } from './Request';
 import { RequestExecutorOptions } from './RequestExecutorOptions';
 import { CertificatesCache } from './CertificatesCache';
@@ -20,6 +21,7 @@ import { Curl, CurlCode } from '@brightsec/node-libcurl';
 import forge from 'node-forge';
 import http from 'node:http';
 import http2 from 'node:http2';
+import tls from 'node:tls';
 import { once } from 'node:events';
 import net, { AddressInfo } from 'node:net';
 import { promisify } from 'node:util';
@@ -324,6 +326,106 @@ describe('HttpRequestExecutor', () => {
 
       // assert
       verify(spiedRequest.loadCert(anything())).once();
+    });
+
+    describe('when a client certificate is configured for the target', () => {
+      const startTls13Server = async (
+        options: tls.TlsOptions,
+        onData: (socket: tls.TLSSocket) => void
+      ): Promise<{ server: tls.Server; baseUrl: string }> => {
+        const server = tls.createServer(
+          {
+            ...createTestTlsCredentials(),
+            minVersion: 'TLSv1.3',
+            maxVersion: 'TLSv1.3',
+            ...options
+          },
+          (socket) => {
+            socket.on('error', () => undefined);
+            socket.once('data', () => onData(socket));
+          }
+        );
+        server.on('tlsClientError', () => undefined);
+        server.listen(0, '127.0.0.1');
+        await once(server, 'listening');
+        const { port } = server.address() as AddressInfo;
+
+        return { server, baseUrl: `https://127.0.0.1:${port}` };
+      };
+
+      const useCertificateFor = (request: Request): Cert[] => {
+        const certs: Cert[] = [
+          { path: '/tmp/not-existing-cert.pem', hostname: '127.0.0.1' }
+        ];
+        when(certificatesResolverMock.resolve(request, anything())).thenReturn(
+          certs
+        );
+
+        return certs;
+      };
+
+      afterEach(() => jest.restoreAllMocks());
+
+      it('should report ECONNRESET and not a certificate failure when the target resets the connection after the TLS handshake', async () => {
+        // arrange
+        const { server, baseUrl } = await startTls13Server({}, (socket) =>
+          (
+            socket as unknown as { _parent: net.Socket }
+          )._parent.resetAndDestroy()
+        );
+        const { request } = createRequest({
+          method: 'POST',
+          body: 'request',
+          url: `${baseUrl}/`
+        });
+        const sut = buildSut({
+          certs: useCertificateFor(request),
+          timeout: 5000
+        });
+        const warn = jest.spyOn(logger, 'warn');
+
+        try {
+          // act
+          const response = await sut.execute(request);
+
+          // assert
+          expect(response.errorCode).toBe('ECONNRESET');
+          const warnings = warn.mock.calls.flat().join(' ');
+          expect(warnings).not.toContain('The TLS connection with certificate');
+          expect(warnings).not.toContain(
+            'excluded from list of known certificates'
+          );
+        } finally {
+          server.close();
+        }
+      });
+
+      it('should report a certificate failure with the real error code when the target rejects the client certificate', async () => {
+        // arrange
+        const { server, baseUrl } = await startTls13Server(
+          { requestCert: true, rejectUnauthorized: true },
+          () => undefined
+        );
+        const { request } = createRequest({ url: `${baseUrl}/` });
+        const sut = buildSut({
+          certs: useCertificateFor(request),
+          timeout: 5000
+        });
+        const warn = jest.spyOn(logger, 'warn');
+
+        try {
+          // act
+          const response = await sut.execute(request);
+
+          // assert
+          expect(response.errorCode).toBe('ECONNRESET');
+          expect(warn.mock.calls.flat().join(' ')).toContain(
+            'The TLS connection with certificate /tmp/not-existing-cert.pem failed'
+          );
+        } finally {
+          server.close();
+        }
+      });
     });
 
     it('should not call loadCert on the provided request if there were no certificates configured', async () => {

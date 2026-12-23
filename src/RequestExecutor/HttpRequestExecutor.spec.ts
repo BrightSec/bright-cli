@@ -428,6 +428,161 @@ describe('HttpRequestExecutor', () => {
       });
     });
 
+    describe('when the target resets the connection after the TLS handshake', () => {
+      // Each connection gets the next behaviour from the list.
+      const startResettingTlsServer = async (
+        behaviours: ('reset' | 'reset-after-headers' | 'answer')[],
+        minVersion: tls.SecureVersion = 'TLSv1.2'
+      ): Promise<{
+        server: net.Server;
+        baseUrl: string;
+        connections: () => number;
+      }> => {
+        let connections = 0;
+        const server = tls.createServer(
+          { ...createTestTlsCredentials(), minVersion, maxVersion: 'TLSv1.3' },
+          (socket) => {
+            const behaviour =
+              behaviours[Math.min(connections, behaviours.length - 1)];
+            connections++;
+            const raw = (socket as unknown as { _parent: net.Socket })._parent;
+            socket.on('error', () => undefined);
+            socket.once('data', () => {
+              if (behaviour === 'reset') {
+                raw.resetAndDestroy();
+              } else if (behaviour === 'reset-after-headers') {
+                socket.write('HTTP/1.1 200 OK\r\nContent-Length: 10\r\n', () =>
+                  setTimeout(() => raw.resetAndDestroy(), 50)
+                );
+              } else {
+                socket.end(
+                  'HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok'
+                );
+              }
+            });
+          }
+        );
+        server.listen(0, '127.0.0.1');
+        await once(server, 'listening');
+        const { port } = server.address() as AddressInfo;
+
+        return {
+          server,
+          baseUrl: `https://127.0.0.1:${port}`,
+          connections: () => connections
+        };
+      };
+
+      afterEach(() => jest.restoreAllMocks());
+
+      it('should repeat the request once limited to TLS 1.2 when no byte of the response arrived', async () => {
+        // arrange
+        const { server, baseUrl, connections } = await startResettingTlsServer([
+          'reset',
+          'answer'
+        ]);
+        const { request } = createRequest({
+          method: 'POST',
+          body: 'request',
+          url: `${baseUrl}/`
+        });
+        const setOpt = jest.spyOn(Curl.prototype, 'setOpt');
+        const sut = buildSut({ timeout: 5000 });
+
+        try {
+          // act
+          const response = await sut.execute(request);
+
+          // assert
+          expect(response).toMatchObject({ statusCode: 200, body: 'ok' });
+          expect(connections()).toBe(2);
+          expect(
+            setOpt.mock.calls.filter(
+              ([option, value]: unknown[]) =>
+                option === 'SSLVERSION' &&
+                value === HttpRequestExecutor.TLS_1_2_AT_MOST
+            )
+          ).toHaveLength(1);
+        } finally {
+          server.close();
+        }
+      });
+
+      it('should report the original reset when the target does not accept TLS 1.2', async () => {
+        // arrange
+        const { server, baseUrl, connections } = await startResettingTlsServer(
+          ['reset', 'answer'],
+          'TLSv1.3'
+        );
+        const { request } = createRequest({
+          method: 'POST',
+          body: 'request',
+          url: `${baseUrl}/`
+        });
+        const sut = buildSut({ timeout: 5000 });
+
+        try {
+          // act
+          const response = await sut.execute(request);
+
+          // assert
+          expect(response.errorCode).toBe('ECONNRESET');
+          expect(connections()).toBe(1);
+        } finally {
+          server.close();
+        }
+      });
+
+      it('should repeat the request only once', async () => {
+        // arrange
+        const { server, baseUrl, connections } = await startResettingTlsServer([
+          'reset'
+        ]);
+        const { request } = createRequest({
+          method: 'POST',
+          body: 'request',
+          url: `${baseUrl}/`
+        });
+        const sut = buildSut({ timeout: 5000 });
+
+        try {
+          // act
+          const response = await sut.execute(request);
+
+          // assert
+          expect(response.errorCode).toBe('ECONNRESET');
+          expect(connections()).toBe(2);
+        } finally {
+          server.close();
+        }
+      });
+
+      it('should not repeat the request when a part of the response arrived', async () => {
+        // arrange
+        const { server, baseUrl, connections } = await startResettingTlsServer([
+          'reset-after-headers',
+          'answer'
+        ]);
+        const { request } = createRequest({
+          method: 'POST',
+          body: 'request',
+          url: `${baseUrl}/`
+        });
+        const sut = buildSut({ timeout: 5000 });
+
+        try {
+          // act
+          const response = await sut.execute(request);
+
+          // assert
+          expect(response.errorCode).toBe('ECONNRESET');
+          expect(connections()).toBe(1);
+        } finally {
+          server.close();
+        }
+      });
+    });
+
     it('should not call loadCert on the provided request if there were no certificates configured', async () => {
       // arrange
       const { baseUrl } = await startServer((_req, res) => {

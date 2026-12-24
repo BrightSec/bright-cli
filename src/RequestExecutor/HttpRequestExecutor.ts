@@ -19,6 +19,8 @@ import {
   CurlAuth,
   CurlFeature,
   CurlGssApi,
+  CurlSslVersion,
+  CurlSslVersionMax,
   HeaderInfo,
   Multi
 } from '@brightsec/node-libcurl';
@@ -36,6 +38,10 @@ type ResponseScriptEntrypoint = (options: {
 
 @injectable()
 export class HttpRequestExecutor implements RequestExecutor {
+  // libcurl takes the minimum and the maximum TLS version as one bitmask.
+  private readonly ONLY_TLS_1_2: number =
+    // eslint-disable-next-line no-bitwise
+    CurlSslVersion.TlsV1_2 | CurlSslVersionMax.TlsV1_2;
   private readonly KEEP_ALIVE_IDLE_TIMEOUT = 60;
   private readonly MAX_HOST_CONNECTIONS = 100;
   private readonly DEFAULT_SCRIPT_ENTRYPOINT = 'handle';
@@ -164,7 +170,70 @@ export class HttpRequestExecutor implements RequestExecutor {
     };
   }
 
-  private request(options: Request): Promise<{
+  private async request(options: Request): Promise<{
+    statusCode: number;
+    headers: Record<string, string | string[]>;
+    rawBody: Buffer;
+    ttfb: number;
+  }> {
+    try {
+      return await this.requestOnce(options);
+    } catch (err) {
+      if (!this.isResetBeforeResponse(err)) {
+        throw err;
+      }
+
+      logger.warn(
+        'The target reset the connection before sending a response, retrying "%s %s" once with TLS 1.2',
+        options.method,
+        TargetUrl.redact(options.url)
+      );
+
+      return this.retryWithTls12(options, err);
+    }
+  }
+
+  // A TLS 1.3 server sends its session tickets right after the handshake.
+  // A response written before the client acknowledged them waits behind them
+  // in the server's send queue (Nagle's algorithm), and a server that then
+  // aborts the connection (RST) throws the response away: the target looks
+  // unreachable. On such a reset, before any byte of the response, repeat the
+  // request once with TLS 1.2, where the tickets are part of the handshake and
+  // nothing is left unacknowledged in front of the response. If the target
+  // does not accept TLS 1.2, report the original reset. The request was
+  // already sent once, so the target receives it twice.
+  private async retryWithTls12(
+    options: Request,
+    originalError: unknown
+  ): Promise<{
+    statusCode: number;
+    headers: Record<string, string | string[]>;
+    rawBody: Buffer;
+    ttfb: number;
+  }> {
+    try {
+      return await this.requestOnce(options, { capTlsTo12: true });
+    } catch (err) {
+      const { tlsEstablished } = (err ?? {}) as { tlsEstablished?: boolean };
+
+      // The target refused TLS 1.2: the retry says nothing about the request.
+      throw tlsEstablished ? err : originalError;
+    }
+  }
+
+  private isResetBeforeResponse(err: unknown): boolean {
+    const { resetAfterHandshake, responseBytes } = (err ?? {}) as {
+      resetAfterHandshake?: boolean;
+      responseBytes?: number;
+    };
+
+    return Boolean(resetAfterHandshake) && responseBytes === 0;
+  }
+
+  private requestOnce(
+    options: Request,
+    { capTlsTo12 = false }: { capTlsTo12?: boolean } = {}
+  ): Promise<{
     statusCode: number;
     headers: Record<string, string | string[]>;
     rawBody: Buffer;
@@ -174,6 +243,10 @@ export class HttpRequestExecutor implements RequestExecutor {
       const curl = new Curl();
 
       this.configureCurl(curl, options);
+
+      if (capTlsTo12) {
+        curl.setOpt('SSLVERSION', this.ONLY_TLS_1_2);
+      }
 
       curl.on(
         'end',
@@ -195,11 +268,21 @@ export class HttpRequestExecutor implements RequestExecutor {
         const curlCode = CurlErrorMapper.resolveCurlCode(err);
 
         if (curlCode !== undefined) {
+          const osErrno = curl.getInfo('OS_ERRNO') as number;
+          const code = CurlErrorMapper.toErrorCode(curlCode, osErrno);
+          const tlsEstablished =
+            (curl.getInfo('APPCONNECT_TIME') as number) > 0;
+
           Object.assign(err, {
-            code: CurlErrorMapper.toErrorCode(
-              curlCode,
-              curl.getInfo('OS_ERRNO') as number
-            )
+            code,
+            tlsEstablished,
+            // libcurl saves no OS errno for a TLS alert (e.g. a rejected client
+            // certificate with TLS 1.3); it saves the errno for a TCP reset.
+            resetAfterHandshake:
+              tlsEstablished && code === 'ECONNRESET' && osErrno !== 0,
+            responseBytes:
+              (curl.getInfo('HEADER_SIZE') as number) +
+              (curl.getInfo('SIZE_DOWNLOAD_T') as number)
           });
         }
 
@@ -727,7 +810,7 @@ export class HttpRequestExecutor implements RequestExecutor {
     return this.handleResponseScript(request, response);
   }
 
-  private tryRequestWithCertificates(
+  private async tryRequestWithCertificates(
     request: Request,
     certs: Cert[]
   ): Promise<Response> {
@@ -745,16 +828,53 @@ export class HttpRequestExecutor implements RequestExecutor {
 
           return response;
         } catch (error) {
-          const msg = Helpers.isTlsCertError(error)
-            ? `Failed to do successful request with certificate ${cert.path}. It will be excluded from list of known certificates.`
-            : `Unexpected error occured during request: ${error}`;
-          logger.warn(msg);
+          logger.warn(
+            this.isCertificateFailure(error)
+              ? `The TLS connection with certificate ${cert.path} failed: ${error}`
+              : `Request with certificate ${cert.path} failed: ${error}`
+          );
           throw error;
         }
       }
     );
 
     // @ts-expect-error TS forces to use es2021
-    return Promise.any(requestsWithCerts);
+    const anySucceeded: Promise<Response> = Promise.any(requestsWithCerts);
+
+    try {
+      return await anySucceeded;
+    } catch (err) {
+      // Promise.any rejects with an AggregateError that has no code of its
+      // own; report the failure of the request instead, so the real error
+      // code (e.g. ECONNRESET) reaches the bridges instead of UNKNOWN.
+      throw this.pickCertificateRequestFailure(err);
+    }
+  }
+
+  // A connection reset by the target after the TLS handshake is not a
+  // certificate problem: the target accepted the TLS connection and the
+  // request was already sent. A rejected client certificate shows up either
+  // before the handshake completes or, with TLS 1.3, as a TLS alert.
+  private isCertificateFailure(error: unknown): boolean {
+    const { resetAfterHandshake } = (error ?? {}) as {
+      resetAfterHandshake?: boolean;
+    };
+
+    return !resetAfterHandshake && Helpers.isTlsCertError(error as Error);
+  }
+
+  private pickCertificateRequestFailure(err: unknown): unknown {
+    const { errors } = (err ?? {}) as { errors?: unknown[] };
+
+    if (!Array.isArray(errors) || errors.length === 0) {
+      return err;
+    }
+
+    // With several certificates, the failure that is not about a certificate
+    // says more about the target than a rejected certificate does.
+    return (
+      errors.find((error: unknown) => !this.isCertificateFailure(error)) ??
+      errors[0]
+    );
   }
 }

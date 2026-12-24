@@ -39,13 +39,10 @@ type ResponseScriptEntrypoint = (options: {
 @injectable()
 export class HttpRequestExecutor implements RequestExecutor {
   // libcurl takes the minimum and the maximum TLS version as one bitmask.
-  public static readonly TLS_1_2_AT_MOST: number =
+  private static readonly ONLY_TLS_1_2: number =
     // eslint-disable-next-line no-bitwise
-    CurlSslVersion.TlsV1 | CurlSslVersionMax.TlsV1_2;
+    CurlSslVersion.TlsV1_2 | CurlSslVersionMax.TlsV1_2;
 
-  // See request(): one more attempt limited to TLS 1.2 when the target resets
-  // the connection before any byte of the response arrived.
-  private static readonly RESET_BEFORE_RESPONSE_RETRIES = 1;
   private readonly KEEP_ALIVE_IDLE_TIMEOUT = 60;
   private readonly MAX_HOST_CONNECTIONS = 100;
   private readonly DEFAULT_SCRIPT_ENTRYPOINT = 'handle';
@@ -174,31 +171,16 @@ export class HttpRequestExecutor implements RequestExecutor {
     };
   }
 
-  // A TLS 1.3 server sends its session tickets right after the handshake.
-  // A response written before the client acknowledged them waits behind them
-  // in the server's send queue (Nagle's algorithm), and a server that then
-  // aborts the connection (RST) throws the response away: the target looks
-  // unreachable. On such a reset, before any byte of the response, repeat the
-  // request once limited to TLS 1.2, where the tickets are part of the
-  // handshake and nothing is left unacknowledged in front of the response.
-  // If the target does not accept TLS 1.2, report the original reset. The
-  // request was already sent once, so the target receives it twice.
-  private async request(
-    options: Request,
-    attempt = 0
-  ): Promise<{
+  private async request(options: Request): Promise<{
     statusCode: number;
     headers: Record<string, string | string[]>;
     rawBody: Buffer;
     ttfb: number;
   }> {
     try {
-      return await this.requestOnce(options, attempt > 0);
+      return await this.requestOnce(options);
     } catch (err) {
-      if (
-        attempt >= HttpRequestExecutor.RESET_BEFORE_RESPONSE_RETRIES ||
-        !this.isResetBeforeResponse(err)
-      ) {
+      if (!this.isResetBeforeResponse(err)) {
         throw err;
       }
 
@@ -208,13 +190,21 @@ export class HttpRequestExecutor implements RequestExecutor {
         TargetUrl.redact(options.url)
       );
 
-      return this.retryWithTls12(options, attempt + 1, err);
+      return this.retryWithTls12(options, err);
     }
   }
 
+  // A TLS 1.3 server sends its session tickets right after the handshake.
+  // A response written before the client acknowledged them waits behind them
+  // in the server's send queue (Nagle's algorithm), and a server that then
+  // aborts the connection (RST) throws the response away: the target looks
+  // unreachable. On such a reset, before any byte of the response, repeat the
+  // request once with TLS 1.2, where the tickets are part of the handshake and
+  // nothing is left unacknowledged in front of the response. If the target
+  // does not accept TLS 1.2, report the original reset. The request was
+  // already sent once, so the target receives it twice.
   private async retryWithTls12(
     options: Request,
-    attempt: number,
     originalError: unknown
   ): Promise<{
     statusCode: number;
@@ -223,7 +213,7 @@ export class HttpRequestExecutor implements RequestExecutor {
     ttfb: number;
   }> {
     try {
-      return await this.request(options, attempt);
+      return await this.requestOnce(options, { capTlsTo12: true });
     } catch (err) {
       const { tlsEstablished } = (err ?? {}) as { tlsEstablished?: boolean };
 
@@ -233,25 +223,17 @@ export class HttpRequestExecutor implements RequestExecutor {
   }
 
   private isResetBeforeResponse(err: unknown): boolean {
-    const { code, tlsEstablished, osErrno, responseBytes } = (err ?? {}) as {
-      code?: unknown;
-      tlsEstablished?: boolean;
-      osErrno?: number;
+    const { resetAfterHandshake, responseBytes } = (err ?? {}) as {
+      resetAfterHandshake?: boolean;
       responseBytes?: number;
     };
 
-    return (
-      code === 'ECONNRESET' &&
-      Boolean(tlsEstablished) &&
-      typeof osErrno === 'number' &&
-      osErrno > 0 &&
-      responseBytes === 0
-    );
+    return Boolean(resetAfterHandshake) && responseBytes === 0;
   }
 
   private requestOnce(
     options: Request,
-    maxTls12: boolean
+    { capTlsTo12 = false }: { capTlsTo12?: boolean } = {}
   ): Promise<{
     statusCode: number;
     headers: Record<string, string | string[]>;
@@ -260,20 +242,12 @@ export class HttpRequestExecutor implements RequestExecutor {
   }> {
     return new Promise((resolve, reject) => {
       const curl = new Curl();
-      let responseBytes = 0;
 
       this.configureCurl(curl, options);
 
-      if (maxTls12) {
-        curl.setOpt('SSLVERSION', HttpRequestExecutor.TLS_1_2_AT_MOST);
+      if (capTlsTo12) {
+        curl.setOpt('SSLVERSION', HttpRequestExecutor.ONLY_TLS_1_2);
       }
-
-      curl.on('header', (chunk: Buffer) => {
-        responseBytes += chunk.length;
-      });
-      curl.on('data', (chunk: Buffer) => {
-        responseBytes += chunk.length;
-      });
 
       curl.on(
         'end',
@@ -296,12 +270,20 @@ export class HttpRequestExecutor implements RequestExecutor {
 
         if (curlCode !== undefined) {
           const osErrno = curl.getInfo('OS_ERRNO') as number;
+          const code = CurlErrorMapper.toErrorCode(curlCode, osErrno);
+          const tlsEstablished =
+            (curl.getInfo('APPCONNECT_TIME') as number) > 0;
 
           Object.assign(err, {
-            code: CurlErrorMapper.toErrorCode(curlCode, osErrno),
-            osErrno,
-            tlsEstablished: (curl.getInfo('APPCONNECT_TIME') as number) > 0,
-            responseBytes
+            code,
+            tlsEstablished,
+            // libcurl saves no OS errno for a TLS alert (e.g. a rejected client
+            // certificate with TLS 1.3); it saves the errno for a TCP reset.
+            resetAfterHandshake:
+              tlsEstablished && code === 'ECONNRESET' && osErrno !== 0,
+            responseBytes:
+              (curl.getInfo('HEADER_SIZE') as number) +
+              (curl.getInfo('SIZE_DOWNLOAD_T') as number)
           });
         }
 
@@ -873,19 +855,13 @@ export class HttpRequestExecutor implements RequestExecutor {
   // A connection reset by the target after the TLS handshake is not a
   // certificate problem: the target accepted the TLS connection and the
   // request was already sent. A rejected client certificate shows up either
-  // before the handshake completes or, with TLS 1.3, as a TLS alert that
-  // libcurl reports without an OS errno.
+  // before the handshake completes or, with TLS 1.3, as a TLS alert.
   private isCertificateFailure(error: unknown): boolean {
-    const { tlsEstablished, osErrno } = error as {
-      tlsEstablished?: boolean;
-      osErrno?: number;
+    const { resetAfterHandshake } = (error ?? {}) as {
+      resetAfterHandshake?: boolean;
     };
 
-    if (tlsEstablished && typeof osErrno === 'number' && osErrno > 0) {
-      return false;
-    }
-
-    return Helpers.isTlsCertError(error as Error);
+    return !resetAfterHandshake && Helpers.isTlsCertError(error as Error);
   }
 
   private pickCertificateRequestFailure(err: unknown): unknown {

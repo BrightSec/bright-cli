@@ -17,7 +17,12 @@ import {
   verify,
   when
 } from 'ts-mockito';
-import { Curl, CurlCode } from '@brightsec/node-libcurl';
+import {
+  Curl,
+  CurlCode,
+  CurlSslVersion,
+  CurlSslVersionMax
+} from '@brightsec/node-libcurl';
 import forge from 'node-forge';
 import http from 'node:http';
 import http2 from 'node:http2';
@@ -500,7 +505,8 @@ describe('HttpRequestExecutor', () => {
             setOpt.mock.calls.filter(
               ([option, value]: unknown[]) =>
                 option === 'SSLVERSION' &&
-                value === HttpRequestExecutor.TLS_1_2_AT_MOST
+                // eslint-disable-next-line no-bitwise
+                value === (CurlSslVersion.TlsV1_2 | CurlSslVersionMax.TlsV1_2)
             )
           ).toHaveLength(1);
         } finally {

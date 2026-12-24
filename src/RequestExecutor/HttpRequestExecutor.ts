@@ -39,10 +39,9 @@ type ResponseScriptEntrypoint = (options: {
 @injectable()
 export class HttpRequestExecutor implements RequestExecutor {
   // libcurl takes the minimum and the maximum TLS version as one bitmask.
-  private static readonly ONLY_TLS_1_2: number =
+  private readonly ONLY_TLS_1_2: number =
     // eslint-disable-next-line no-bitwise
     CurlSslVersion.TlsV1_2 | CurlSslVersionMax.TlsV1_2;
-
   private readonly KEEP_ALIVE_IDLE_TIMEOUT = 60;
   private readonly MAX_HOST_CONNECTIONS = 100;
   private readonly DEFAULT_SCRIPT_ENTRYPOINT = 'handle';
@@ -246,7 +245,7 @@ export class HttpRequestExecutor implements RequestExecutor {
       this.configureCurl(curl, options);
 
       if (capTlsTo12) {
-        curl.setOpt('SSLVERSION', HttpRequestExecutor.ONLY_TLS_1_2);
+        curl.setOpt('SSLVERSION', this.ONLY_TLS_1_2);
       }
 
       curl.on(
